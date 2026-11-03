@@ -200,3 +200,9 @@
 "Version %@ is available. You are currently running version %@.\n\nWould you like to download it now?" = "La versión %1$@ está disponible. Actualmente usas la versión %2$@.\n\n¿Quieres descargarla ahora?";
 "View Release" = "Ver versión";
 "You are running the latest version of CCSwitcher (%@)." = "Usas la versión más reciente de CCSwitcher (%@).";
+
+/* Auto-switch */
+"Auto-switch" = "Cambio automático";
+"Switch account before hitting the limit" = "Cambiar de cuenta antes de llegar al límite";
+"Switch at" = "Cambiar al";
+"When the active account's 5-hour or weekly usage reaches this level, CCSwitcher switches to the account with the most quota left. Checked on every refresh; a 5-minute cooldown prevents rapid flip-flopping." = "Cuando el uso de 5 horas o semanal de la cuenta activa alcanza este nivel, CCSwitcher cambia a la cuenta con más cuota disponible. Se comprueba en cada actualización; un enfriamiento de 5 minutos evita cambios bruscos.";

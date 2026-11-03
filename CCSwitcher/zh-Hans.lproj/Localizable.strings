@@ -162,3 +162,9 @@
 "Weekly — usage vs time (7d)" = "每周 — 用量 vs 时间（7天）";
 "The vertical line marks time elapsed in the window; fill past it means you're using faster than the clock." = "竖线 = 时间进度（该时段已过去多少）；填充超过它 = 你用得比时间快。";
 "Claude Fable 5 — most powerful model, the new flagship tier" = "Claude Fable 5 — 最强大的模型，全新旗舰层级";
+
+/* Auto-switch */
+"Auto-switch" = "自动切换";
+"Switch account before hitting the limit" = "在达到限额前切换账户";
+"Switch at" = "切换阈值";
+"When the active account's 5-hour or weekly usage reaches this level, CCSwitcher switches to the account with the most quota left. Checked on every refresh; a 5-minute cooldown prevents rapid flip-flopping." = "当活跃账户的 5 小时或每周用量达到此水平时，CCSwitcher 会切换到剩余配额最多的账户。每次刷新时检查；5 分钟冷却时间可防止频繁来回切换。";

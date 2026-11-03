@@ -105,6 +105,31 @@ final class AppState: ObservableObject {
     /// Cap on concurrent in-flight usage requests inside one fetch round.
     private static let usageMaxConcurrency = 3
 
+    /// When each account's usage was last read successfully.
+    private var accountUsageSampledAt: [UUID: Date] = [:]
+
+    // MARK: - Auto-switch
+
+    private var isSwitching = false
+
+    /// Written by SettingsView via @AppStorage.
+    private var autoSwitchEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "autoSwitchEnabled")
+    }
+
+    private var autoSwitchThreshold: Double {
+        let stored = UserDefaults.standard.double(forKey: "autoSwitchThreshold")
+        return stored == 0 ? 90 : stored
+    }
+
+    /// A candidate must sit this far below the threshold, so two accounts
+    /// hovering at the line never ping-pong.
+    private static let autoSwitchHysteresis: Double = 10
+    private static let autoSwitchCooldown: TimeInterval = 300
+
+    private var lastAutoSwitchAt: Date?
+    private var isEvaluatingAutoSwitch = false
+
     // MARK: - Initialization
 
     init() {
@@ -134,6 +159,14 @@ final class AppState: ObservableObject {
     ///   re-running `claude auth status` (an expensive CLI fork). Used by
     ///   `switchTo` and `loginNewAccount` to avoid double-querying.
     func refresh(knownStatus: AuthStatus? = nil, force: Bool = false) async {
+        let cycleStart = Date()
+        await runRefresh(knownStatus: knownStatus, force: force)
+        // A skipped or superseded refresh must not decide anything.
+        guard let lastUsageRefresh, lastUsageRefresh >= cycleStart else { return }
+        await evaluateAutoSwitch(cycleStart: cycleStart)
+    }
+
+    private func runRefresh(knownStatus: AuthStatus?, force: Bool) async {
         guard !isLoggingIn else {
             log.info("[refresh] Skipping: login in progress")
             return
@@ -394,6 +427,7 @@ final class AppState: ObservableObject {
                     await anchorLiveCredential(to: existingId)
                 }
                 errorMessage = String(localized: "Account already exists - credentials refreshed", bundle: L10n.bundle)
+                lastAutoSwitchAt = Date()
                 isLoggingIn = false
                 return
             }
@@ -422,6 +456,7 @@ final class AppState: ObservableObject {
             }
             accounts.append(account)
             activeAccount = account
+            lastAutoSwitchAt = Date()
             scheduleSave()
             await refreshBackupPresence()
             log.info("[loginNewAccount] Step 6: New account active. Total: \(self.accounts.count)")
@@ -471,6 +506,12 @@ final class AppState: ObservableObject {
             log.info("[switchTo] No switch needed (same account or no active account)")
             return
         }
+        guard !isSwitching else {
+            log.info("[switchTo] Another switch is in progress")
+            return
+        }
+        isSwitching = true
+        defer { isSwitching = false }
 
         log.info("[switchTo] ===== Switching from \(currentActive.email) to \(account.email) =====")
 
@@ -500,6 +541,7 @@ final class AppState: ObservableObject {
                 }
             }
             activeAccount = account
+            lastAutoSwitchAt = Date()
             scheduleSave()
 
             // Fresh credentials in place — drop any stale block so usage is
@@ -560,6 +602,7 @@ final class AppState: ObservableObject {
                     accounts[i].isActive = (i == index)
                 }
                 activeAccount = accounts[index]
+                lastAutoSwitchAt = Date()
                 scheduleSave()
             }
 
@@ -575,6 +618,109 @@ final class AppState: ObservableObject {
             errorMessage = error.localizedDescription
             isLoggingIn = false
             log.error("[reauth] Error: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Auto-switch evaluation
+
+    /// Move off the active account once it reaches the threshold. Candidates are
+    /// ranked from the samples we hold, and the chosen one is re-read first when
+    /// this cycle didn't sample it: inactive accounts are polled rarely, and their
+    /// quota may have been spent elsewhere meanwhile.
+    private func evaluateAutoSwitch(cycleStart: Date) async {
+        guard autoSwitchEnabled, !isEvaluatingAutoSwitch, !isLoggingIn, !isSwitching, !isLoading,
+              let active = activeAccount else { return }
+        if let lastAutoSwitchAt, Date().timeIntervalSince(lastAutoSwitchAt) < Self.autoSwitchCooldown { return }
+
+        let threshold = autoSwitchThreshold
+        let activeSampledThisCycle = (accountUsageSampledAt[active.id] ?? .distantPast) >= cycleStart
+        guard let activeUtil = AutoSwitchEngine.bindingUtilization(accountUsage[active.id], requireKnownWindow: !activeSampledThisCycle),
+              activeUtil >= threshold else { return }
+
+        isEvaluatingAutoSwitch = true
+        defer { isEvaluatingAutoSwitch = false }
+
+        let candidates = accounts.filter { $0.id != active.id }
+        var switchable = Set<UUID>()
+        for candidate in candidates where await isSwitchable(candidate) {
+            switchable.insert(candidate.id)
+        }
+        let ranked = AutoSwitchEngine.rankedTargets(
+            active: active,
+            candidates: candidates,
+            usageByAccount: accountUsage,
+            isSwitchable: { switchable.contains($0.id) },
+            activeSampledThisCycle: activeSampledThisCycle,
+            threshold: threshold,
+            hysteresisPct: Self.autoSwitchHysteresis
+        )
+        guard !ranked.isEmpty else { return }
+
+        // The trigger reading only speaks for the account holding the live
+        // credential, so an unresolved desync never moves the user.
+        guard await liveCredentialOwner().credentialAccountId == active.id else {
+            log.warning("[autoSwitch] Live credential is not confirmed to be the active account's; staying put")
+            return
+        }
+
+        log.info("[autoSwitch] Active account at \(Int(activeUtil))% (threshold \(Int(threshold))%); \(ranked.count) candidate(s)")
+        let ceiling = threshold - Self.autoSwitchHysteresis
+        var freshRequestBudget = 1
+        for target in ranked {
+            let usage: UsageAPIResponse?
+            if let sampledAt = accountUsageSampledAt[target.id], sampledAt >= cycleStart {
+                usage = accountUsage[target.id]
+            } else if freshRequestBudget > 0 {
+                freshRequestBudget -= 1
+                usage = await fetchUsageNow(for: target)
+            } else {
+                continue
+            }
+
+            guard let verifiedUtil = AutoSwitchEngine.bindingUtilization(usage), verifiedUtil <= ceiling else {
+                log.info("[autoSwitch] Candidate \(target.id) failed verification; trying next")
+                continue
+            }
+
+            // The awaits above can span a login, a refresh or a manual switch.
+            guard !isLoggingIn, !isLoading, !isSwitching, activeAccount?.id == active.id else {
+                log.info("[autoSwitch] State changed during verification; standing down")
+                return
+            }
+
+            log.info("[autoSwitch] Switching to \(target.id), verified at \(Int(verifiedUtil))%")
+            lastAutoSwitchAt = Date()
+            await switchTo(target)
+            return
+        }
+        log.info("[autoSwitch] Threshold reached but no candidate verified; staying put")
+    }
+
+    private func isSwitchable(_ account: Account) async -> Bool {
+        guard accountRejectedRefreshToken[account.id] == nil,
+              accountUsageErrors[account.id]?.isExpired != true,
+              let backup = await keychain.getAccountBackup(forAccountId: account.id.uuidString) else { return false }
+        return backup.hasUsableCredentials
+    }
+
+    /// One reading from an inactive account's stored token. Never refreshes the
+    /// token: a candidate that can't answer right now just isn't chosen.
+    private func fetchUsageNow(for account: Account) async -> UsageAPIResponse? {
+        if let until = accountUsageRateLimitedUntil[account.id], until > Date() { return nil }
+        guard let tokenJSON = await keychain.getAccountBackup(forAccountId: account.id.uuidString)?.token,
+              let credentials = ClaudeService.extractCredentials(from: tokenJSON) else { return nil }
+        do {
+            let usage = try await claudeService.getUsageLimits(accessToken: credentials.accessToken)
+            accountUsage[account.id] = usage
+            accountUsageSampledAt[account.id] = Date()
+            accountUsageErrors[account.id] = nil
+            return usage
+        } catch ClaudeService.UsageError.rateLimited(let retryAfter) {
+            accountUsageRateLimitedUntil[account.id] = Date().addingTimeInterval(retryAfter)
+            return nil
+        } catch {
+            log.info("[autoSwitch] Could not read usage for candidate \(account.id): \(error)")
+            return nil
         }
     }
 
@@ -740,6 +886,7 @@ final class AppState: ObservableObject {
             switch r.payload {
             case .success(let usage):
                 accountUsage[r.accountId] = usage
+                accountUsageSampledAt[r.accountId] = Date()
                 accountUsageErrors[r.accountId] = nil
                 accountUsageRateLimitedUntil[r.accountId] = nil
                 log.info("[fetchUsage] \(r.email): session=\(usage.fiveHour?.utilization ?? -1)%, weekly=\(usage.sevenDay?.utilization ?? -1)%")
@@ -770,6 +917,7 @@ final class AppState: ObservableObject {
                                     credentialAnchor.anchor(accountId: r.accountId, accessToken: refreshedToken)
                                     if let usage = try? await claudeService.getUsageLimits(accessToken: refreshedToken) {
                                         accountUsage[r.accountId] = usage
+                                        accountUsageSampledAt[r.accountId] = Date()
                                         accountUsageErrors[r.accountId] = nil
                                         log.info("[fetchUsage] Recovered \(r.email) via delegated CLI refresh.")
                                         continue
@@ -918,6 +1066,7 @@ final class AppState: ObservableObject {
         do {
             let usage = try await claudeService.getUsageLimits(accessToken: refreshed.accessToken)
             accountUsage[accountId] = usage
+            accountUsageSampledAt[accountId] = Date()
             accountUsageErrors[accountId] = nil
             log.info("[refresh] Recovered \(email) via direct OAuth refresh")
             return true
@@ -1050,6 +1199,7 @@ final class AppState: ObservableObject {
         // against the credential, so the active badge belongs to its owner.
         if case .desynced(_, let credentialOwner) = await liveCredentialOwner(),
            let index = accounts.firstIndex(where: { $0.id == credentialOwner }) {
+            if activeAccount?.id != credentialOwner { lastAutoSwitchAt = Date() }
             for i in accounts.indices {
                 accounts[i].isActive = (i == index)
             }
@@ -1063,6 +1213,8 @@ final class AppState: ObservableObject {
         }
 
         if let index = accounts.firstIndex(where: { $0.email == email }) {
+            // An account chosen outside the app gets the same grace as a manual switch.
+            if activeAccount?.id != accounts[index].id { lastAutoSwitchAt = Date() }
             for i in accounts.indices {
                 accounts[i].isActive = (i == index)
             }
