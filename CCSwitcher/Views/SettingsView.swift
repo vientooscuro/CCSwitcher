@@ -75,7 +75,7 @@ struct SettingsView: View {
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
-                        Slider(value: $autoSwitchThreshold, in: 50...99, step: 1)
+                        Slider(value: $autoSwitchThreshold, in: 15...99, step: 1)
                             .accessibilityLabel("Switch at")
                     }
                     Text("When the active account's 5-hour or weekly usage reaches this level, CCSwitcher switches to the account with the most quota left. Checked on every refresh; a 5-minute cooldown prevents rapid flip-flopping.")
