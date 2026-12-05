@@ -105,6 +105,14 @@ final class CodexDesktopProfiles {
         }
         try manager.createDirectory(at: shortcutDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shortcutDirectory.path)
+        // Codex recreates its home as a plain directory if the shortcut disappears while it runs.
+        let isStray = (try? profile.launchHome.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]))
+            .map { $0.isDirectory == true && $0.isSymbolicLink != true } ?? false
+        if isStray {
+            // Files can't move under a live process; opening will just activate it.
+            guard Self.runningInstance(for: profile) == nil else { return }
+            try adoptStrayHome(of: profile)
+        }
         if manager.fileExists(atPath: profile.launchHome.path) {
             guard (try? manager.destinationOfSymbolicLink(atPath: profile.launchHome.path)) == profile.home.path else {
                 throw CocoaError(.fileWriteInvalidFileName)
@@ -118,6 +126,34 @@ final class CodexDesktopProfiles {
             guard manager.createFile(atPath: config.path, contents: contents, attributes: [.posixPermissions: 0o600]) else {
                 throw CocoaError(.fileWriteUnknown)
             }
+        }
+    }
+
+    private func adoptStrayHome(of profile: CodexDesktopProfile) throws {
+        let manager = FileManager.default
+        func isDirectory(_ url: URL) -> Bool {
+            (try? manager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
+        }
+        func merge(_ source: URL, into destination: URL) throws {
+            if !manager.fileExists(atPath: destination.path) {
+                try manager.moveItem(at: source, to: destination)
+            } else if isDirectory(source), isDirectory(destination) {
+                for name in try manager.contentsOfDirectory(atPath: source.path) {
+                    try merge(source.appendingPathComponent(name), into: destination.appendingPathComponent(name))
+                }
+                if try manager.contentsOfDirectory(atPath: source.path).isEmpty { try manager.removeItem(at: source) }
+            }
+        }
+        // Top-level files are databases with sidecars, which must never be mixed with the profile's own.
+        for name in try manager.contentsOfDirectory(atPath: profile.launchHome.path) {
+            let source = profile.launchHome.appendingPathComponent(name)
+            if isDirectory(source) { try merge(source, into: profile.home.appendingPathComponent(name)) }
+        }
+        if try manager.contentsOfDirectory(atPath: profile.launchHome.path).isEmpty {
+            try manager.removeItem(at: profile.launchHome)
+        } else {
+            let leftovers = profile.home.appendingPathComponent("recovered-shortcut-\(UUID().uuidString)")
+            try manager.moveItem(at: profile.launchHome, to: leftovers)
         }
     }
 

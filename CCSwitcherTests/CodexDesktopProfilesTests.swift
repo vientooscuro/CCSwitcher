@@ -95,6 +95,38 @@ final class CodexDesktopProfilesTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: profile.launchHome.path), root.path)
     }
 
+    func testPrepareAdoptsDirectoryRecreatedInPlaceOfShortcut() throws {
+        let profile = profiles.profile(for: UUID())
+        try profiles.prepare(profile)
+        let manager = FileManager.default
+        try manager.removeItem(at: profile.launchHome)
+        func write(_ text: String, _ path: String, in base: URL) throws {
+            let url = base.appendingPathComponent(path)
+            try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url)
+        }
+        try write("kept", "state.sqlite", in: profile.home)
+        try write("stray", "state.sqlite", in: profile.launchHome)
+        try write("stray-wal", "state.sqlite-wal", in: profile.launchHome)
+        try write("old", "worktrees/old/file", in: profile.home)
+        try write("new", "worktrees/new/file", in: profile.launchHome)
+
+        try profiles.prepare(profile)
+
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: profile.launchHome.path), profile.home.path)
+        func read(_ path: String) throws -> String {
+            try String(contentsOf: profile.home.appendingPathComponent(path), encoding: .utf8)
+        }
+        XCTAssertEqual(try read("state.sqlite"), "kept")
+        XCTAssertFalse(manager.fileExists(atPath: profile.home.appendingPathComponent("state.sqlite-wal").path))
+        XCTAssertEqual(try read("worktrees/old/file"), "old")
+        XCTAssertEqual(try read("worktrees/new/file"), "new")
+        let recovered = try XCTUnwrap(manager.contentsOfDirectory(atPath: profile.home.path)
+            .first { $0.hasPrefix("recovered-shortcut-") })
+        XCTAssertEqual(try read("\(recovered)/state.sqlite"), "stray")
+        XCTAssertEqual(try read("\(recovered)/state.sqlite-wal"), "stray-wal")
+    }
+
     private func writeAuth(email: String, to url: URL) throws {
         let payload = try JSONSerialization.data(withJSONObject: ["email": email]).base64EncodedString()
         let json: [String: Any] = ["auth_mode": "chatgpt", "tokens": [
