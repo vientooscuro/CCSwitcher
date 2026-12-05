@@ -8,6 +8,8 @@ struct SettingsView: View {
     @EnvironmentObject private var updateChecker: UpdateChecker
     @AppStorage("refreshInterval") private var refreshInterval: Double = 300
     @AppStorage("showFullEmail") private var showFullEmail = false
+    @AppStorage("autoSwitchEnabled") private var autoSwitchEnabled = false
+    @AppStorage("autoSwitchThreshold") private var autoSwitchThreshold = 90.0
     @AppStorage("appLanguage") private var appLanguage = "auto"
     @State private var launchAtLogin = false
 
@@ -59,6 +61,26 @@ struct SettingsView: View {
                 .onChange(of: refreshInterval) { _, newValue in
                     appState.startAutoRefresh(interval: newValue)
                     providerHub.startPeriodicRefresh(interval: newValue)
+                }
+            }
+
+            Section("Auto-switch") {
+                Toggle("Switch account before hitting the limit", isOn: $autoSwitchEnabled)
+                if autoSwitchEnabled {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Switch at")
+                            Spacer()
+                            Text(verbatim: "\(Int(autoSwitchThreshold))%")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $autoSwitchThreshold, in: 15...99, step: 1)
+                            .accessibilityLabel("Switch at")
+                    }
+                    Text("When the active account's 5-hour or weekly usage reaches this level, CCSwitcher switches to the account with the most quota left. Checked on every refresh; a 5-minute cooldown prevents rapid flip-flopping.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
