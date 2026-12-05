@@ -132,6 +132,8 @@
 "Could not capture credentials" = "Impossible de récupérer les identifiants";
 "No stored credentials for %@. Use re-authenticate to fix." = "Aucun identifiant enregistré pour %@. Utilisez la réauthentification pour corriger.";
 "The stored credentials for %@ are empty. Use re-authenticate to sign in again." = "Les identifiants enregistrés pour %@ sont vides. Réauthentifiez-vous pour vous reconnecter.";
+"The sign-in for %@ has expired. Use re-authenticate to sign in again." = "La connexion de %@ a expiré. Utilisez la réauthentification pour vous reconnecter.";
+"Couldn't save the sign-in of %@, so nothing was switched." = "Impossible d’enregistrer la connexion de %@ : aucun changement de compte.";
 "Claude reports %@, but the stored sign-in still belongs to %@. Switch accounts once, then add." = "Claude indique %1$@, mais la connexion enregistrée appartient toujours à %2$@. Changez de compte une fois, puis ajoutez-le.";
 "Claude reports %@, but the stored sign-in is still %@'s — another Claude Code session rewrote the identity. Switch accounts once to re-sync." = "Claude indique %1$@, mais la connexion enregistrée est toujours celle de %2$@ : une autre session Claude Code a réécrit l'identité. Changez de compte une fois pour resynchroniser.";
 "Can't tell which account the current sign-in belongs to. Switch accounts once to re-sync." = "Impossible de déterminer à quel compte appartient la connexion actuelle. Changez de compte une fois pour resynchroniser.";

@@ -34,6 +34,7 @@ final class ClaudeService: @unchecked Sendable {
     /// default 60s causes usage fetch / token refresh to hang for up to a
     /// minute when the API endpoint is unresponsive.
     private let session: URLSession
+    private let loginProcess = OSAllocatedUnfairLock<Process?>(uncheckedState: nil)
 
     private init() {
         let initialPath: String
@@ -548,12 +549,18 @@ final class ClaudeService: @unchecked Sendable {
 
         // Read the source live credentials once: used to refresh the source
         // backup (Step 1) and to roll back Step 3 if it half-completes.
-        let sourceToken = await keychain.readClaudeToken()
+        var sourceToken = await keychain.readClaudeToken()
         let sourceOAuth = await keychain.readOAuthAccount()
 
         log.info("[switchAccount] Step 1: Backing up current account...")
         if liveCredentialIsSource {
+            // The live credential is the newest copy of this account's rotating
+            // grant, so overwriting it unsaved can strand the account.
             let saved = await backUpLiveCredential(for: currentAccount)
+            guard !Self.mustAbortSwitch(sourceSaved: saved, liveToken: sourceToken) else {
+                log.error("[switchAccount] Step 1: ABORT: could not back up the current account")
+                throw ClaudeServiceError.sourceBackupFailed(email: currentAccount.email)
+            }
             log.info("[switchAccount] Step 1: Backup saved: \(saved)")
         } else {
             log.warning("[switchAccount] Step 1: Live credential is not confirmed to be \(currentAccount.email)'s; skipping its backup")
@@ -584,6 +591,16 @@ final class ClaudeService: @unchecked Sendable {
             let tokenRestored = await keychain.writeClaudeToken(sourceToken)
             let oauthRestored = await keychain.writeOAuthAccount(sourceOAuth)
             log.info("[switchAccount] Rolled back after \(reason): token=\(tokenRestored), oauthAccount=\(oauthRestored)")
+        }
+
+        // A running Claude Code session may have rotated the credential since
+        // Step 1 saved it.
+        if liveCredentialIsSource, let latest = await keychain.readClaudeToken(), latest != sourceToken {
+            let saved = await backUpLiveCredential(for: currentAccount)
+            guard !Self.mustAbortSwitch(sourceSaved: saved, liveToken: latest) else {
+                throw ClaudeServiceError.sourceBackupFailed(email: currentAccount.email)
+            }
+            sourceToken = latest
         }
 
         // Write both target values. A half-written switch (new token but old
@@ -634,6 +651,14 @@ final class ClaudeService: @unchecked Sendable {
     /// alone can pair a foreign token with an account's backup slot. This check
     /// reflects the identity the server actually attributes to the live token.
     /// Returns false (refuses to vouch) on any mismatch or error.
+    /// A live token with blanked secrets holds nothing to lose; blocking on it
+    /// would leave no way off a signed-out account.
+    static func mustAbortSwitch(sourceSaved: Bool, liveToken: String?) -> Bool {
+        guard !sourceSaved else { return false }
+        guard let liveToken else { return true }
+        return AccountBackup(token: liveToken, oauthAccount: [:]).hasUsableCredentials
+    }
+
     private func liveTokenIdentityMatches(_ expectedEmail: String) async -> Bool {
         do {
             let status = try await getAuthStatus()
@@ -781,7 +806,10 @@ final class ClaudeService: @unchecked Sendable {
     /// Run `claude auth login` which opens browser for OAuth.
     func login() async throws {
         log.info("[login] Starting `claude auth login`... (will open browser)")
-        _ = try await runClaude(args: ["auth", "login"], timeout: 600)
+        defer { loginProcess.withLockUnchecked { $0 = nil } }
+        _ = try await runClaude(args: ["auth", "login"], timeout: 600) { [loginProcess] process in
+            loginProcess.withLockUnchecked { $0 = process }
+        }
         log.info("[login] `claude auth login` process exited")
 
         try await Task.sleep(for: .seconds(1))
@@ -789,6 +817,13 @@ final class ClaudeService: @unchecked Sendable {
     }
 
     /// Run `claude auth logout`
+    /// Terminate a `claude auth login` still waiting for the browser.
+    func cancelLogin() {
+        loginProcess.withLockUnchecked { process in
+            if process?.isRunning == true { process?.terminate() }
+        }
+    }
+
     func logout() async throws {
         log.info("[logout] Running `claude auth logout`...")
         _ = try await runClaude(args: ["auth", "logout"])
@@ -913,7 +948,8 @@ final class ClaudeService: @unchecked Sendable {
     private func runClaude(
         args: [String],
         timeout: TimeInterval = 60,
-        acceptedExitCodes: Set<Int32> = [0]
+        acceptedExitCodes: Set<Int32> = [0],
+        onLaunch: (@Sendable (Process) -> Void)? = nil
     ) async throws -> String {
         let claudePath = self.claudePath
         let env = Self.buildEnvironment(claudePath: claudePath)
@@ -931,6 +967,7 @@ final class ClaudeService: @unchecked Sendable {
 
                 do {
                     try process.run()
+                    onLaunch?(process)
                     let result = ProcessWaiter.waitUntilExit(process, capturing: pipe, timeout: timeout)
                     let output = String(data: result.output, encoding: .utf8) ?? ""
 
@@ -968,9 +1005,12 @@ enum ClaudeServiceError: LocalizedError {
     case switchVerificationFailed
     case switchWrongAccount(expected: String, actual: String)
     case backupCredentialsUnusable(email: String)
+    case sourceBackupFailed(email: String)
 
     var errorDescription: String? {
         switch self {
+        case .sourceBackupFailed(let email):
+            return String(localized: "Couldn't save the sign-in of \(email), so nothing was switched.", bundle: L10n.bundle)
         case .backupCredentialsUnusable(let email):
             return String(localized: "The stored credentials for \(email) are empty. Use re-authenticate to sign in again.", bundle: L10n.bundle)
         case .invalidOutput:

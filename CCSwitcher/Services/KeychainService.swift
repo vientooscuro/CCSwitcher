@@ -80,6 +80,37 @@ struct AccountBackup: Codable, @unchecked Sendable {
         return !accessToken.isEmpty || !refreshToken.isEmpty
     }
 
+    private var oauthBlock: [String: Any]? {
+        guard let data = token.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return root["claudeAiOauth"] as? [String: Any]
+    }
+
+    var refreshToken: String? {
+        guard let value = oauthBlock?["refreshToken"] as? String, !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// Expiry of the refresh token itself. The CLI never extends it, so past it
+    /// only a new sign-in helps. As in the CLI, a value the access token claims
+    /// to outlive by more than three days is treated as stale.
+    var loginEndsAt: Date? {
+        guard let oauth = oauthBlock,
+              let value = (oauth["refreshTokenExpiresAt"] as? NSNumber)?.doubleValue,
+              value > 0 else { return nil }
+        if let accessExpiry = (oauth["expiresAt"] as? NSNumber)?.doubleValue,
+           accessExpiry > value + 3 * 86_400_000 { return nil }
+        return Date(timeIntervalSince1970: value / 1000)
+    }
+
+    /// Writing a dead sign-in into the live slot passes `claude auth status`,
+    /// which reads only local state, and the CLI then signs itself out. An
+    /// expired access token alone is fine: the CLI renews it.
+    func isSignInEnded(rejectedRefreshToken: String? = nil, now: Date = Date()) -> Bool {
+        if let loginEndsAt, loginEndsAt <= now { return true }
+        return refreshToken != nil && refreshToken == rejectedRefreshToken
+    }
+
     let token: String
     let oauthAccount: [String: AnyCodable]
 }

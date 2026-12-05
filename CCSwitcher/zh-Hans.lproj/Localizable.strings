@@ -132,6 +132,8 @@
 "Could not capture credentials" = "无法获取凭据";
 "No stored credentials for %@. Use re-authenticate to fix." = "没有 %@ 的存储凭据。请使用重新认证来修复。";
 "The stored credentials for %@ are empty. Use re-authenticate to sign in again." = "%@ 的已保存凭据为空。请重新认证以再次登录。";
+"The sign-in for %@ has expired. Use re-authenticate to sign in again." = "%@ 的登录已过期。请重新认证以再次登录。";
+"Couldn't save the sign-in of %@, so nothing was switched." = "无法保存 %@ 的登录信息，因此未进行切换。";
 "Claude reports %@, but the stored sign-in still belongs to %@. Switch accounts once, then add." = "Claude 报告的账号是 %1$@，但保存的登录凭据仍属于 %2$@。请先切换一次账号，再添加。";
 "Claude reports %@, but the stored sign-in is still %@'s — another Claude Code session rewrote the identity. Switch accounts once to re-sync." = "Claude 报告的账号是 %1$@，但保存的登录凭据仍是 %2$@ 的 —— 另一个 Claude Code 会话改写了账号标识。请切换一次账号以重新同步。";
 "Can't tell which account the current sign-in belongs to. Switch accounts once to re-sync." = "无法确定当前登录凭据属于哪个账号。请切换一次账号以重新同步。";

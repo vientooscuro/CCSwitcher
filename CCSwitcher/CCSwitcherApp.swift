@@ -12,6 +12,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
+    private var terminateReplyPending = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // A browser login left running would replace the CLI's credentials
+        // after we are gone, with nobody to record them.
+        ClaudeService.shared.cancelLogin()
+        guard CredentialWriteGate.isBusy else { return .terminateNow }
+        if !terminateReplyPending {
+            terminateReplyPending = true
+            Task { @MainActor in
+                await CredentialWriteGate.waitUntilIdle(timeout: .seconds(30))
+                terminateReplyPending = false
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // App starts as agent/accessory due to LSUIElement
     }

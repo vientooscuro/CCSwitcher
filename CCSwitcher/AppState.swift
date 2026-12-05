@@ -510,16 +510,40 @@ final class AppState: ObservableObject {
     }
 
     func removeAccount(_ account: Account) {
+        guard activeAccount?.id == account.id else {
+            dropAccount(account)
+            return
+        }
+        let others = accounts.filter { $0.id != account.id }
+        guard !others.isEmpty else {
+            dropAccount(account)
+            return
+        }
+        // The CLI is signed in to this account, so move it away first, while the
+        // model still says so: otherwise `switchTo` sees nothing to do.
+        Task {
+            var next = others[0]
+            for candidate in others where await isSwitchable(candidate) {
+                next = candidate
+                break
+            }
+            await switchTo(next)
+            guard activeAccount?.id != account.id else {
+                log.warning("[removeAccount] Could not switch away from \(account.id); keeping it")
+                return
+            }
+            dropAccount(account)
+        }
+    }
+
+    private func dropAccount(_ account: Account) {
         log.info("[removeAccount] Removing account \(account.id)")
         Task { await keychain.removeAccountBackup(forAccountId: account.id.uuidString) }
         credentialAnchor.forget(accountId: account.id)
         accounts.removeAll { $0.id == account.id }
-        if account.isActive, let first = accounts.first {
-            accounts[accounts.startIndex].isActive = true
-            activeAccount = accounts.first
-            log.info("[removeAccount] Removed active account, switching to first remaining")
-            Task { await switchTo(first) }
-        }
+        accountUsage[account.id] = nil
+        accountUsageErrors[account.id] = nil
+        if activeAccount?.id == account.id { activeAccount = nil }
         scheduleSave()
         Task { await refreshBackupPresence() }
         log.info("[removeAccount] Done. Remaining accounts: \(self.accounts.count)")
@@ -549,8 +573,16 @@ final class AppState: ObservableObject {
             errorMessage = String(localized: "The stored credentials for \(account.email) are empty. Use re-authenticate to sign in again.", bundle: L10n.bundle)
             return
         }
+        guard !targetBackup.isSignInEnded(rejectedRefreshToken: accountRejectedRefreshToken[account.id]) else {
+            log.error("[switchTo] ABORT: the target's sign-in has ended")
+            markSignInEnded(account, backup: targetBackup)
+            errorMessage = accountUsageErrors[account.id]?.message
+            return
+        }
 
         isLoading = true
+        CredentialWriteGate.isBusy = true
+        defer { CredentialWriteGate.isBusy = false }
         do {
             // switchAccount returns the verified status — pass it to refresh
             // so we don't fork `claude auth status` a second time.
@@ -566,7 +598,9 @@ final class AppState: ObservableObject {
             }
             activeAccount = account
             lastAutoSwitchAt = Date()
-            scheduleSave()
+            // Not debounced: a pending quit may go through right after this.
+            saveAccountsImmediate()
+            CredentialWriteGate.isBusy = false
 
             // Fresh credentials in place — drop any stale block so usage is
             // retried immediately for the account we just switched to.
@@ -724,7 +758,18 @@ final class AppState: ObservableObject {
         guard accountRejectedRefreshToken[account.id] == nil,
               accountUsageErrors[account.id]?.isExpired != true,
               let backup = await keychain.getAccountBackup(forAccountId: account.id.uuidString) else { return false }
-        return backup.hasUsableCredentials
+        return backup.hasUsableCredentials && !backup.isSignInEnded()
+    }
+
+    /// Show the account as signed out and stop sending its dead refresh token.
+    private func markSignInEnded(_ account: Account, backup: AccountBackup) {
+        accountRejectedRefreshToken[account.id] = backup.refreshToken ?? ""
+        accountUsage[account.id] = nil
+        accountUsageErrors[account.id] = UsageErrorState(
+            isExpired: true,
+            isRateLimited: false,
+            message: String(localized: "The sign-in for \(account.email) has expired. Use re-authenticate to sign in again.", bundle: L10n.bundle)
+        )
     }
 
     /// One reading from an inactive account's stored token. Never refreshes the
@@ -1028,6 +1073,14 @@ final class AppState: ObservableObject {
         }
         guard let storedJSON else {
             log.warning("[refresh] No stored token for \(email)")
+            return false
+        }
+        if !isActive,
+           let account = accounts.first(where: { $0.id == accountId }),
+           let backup = await keychain.getAccountBackup(forAccountId: accountId.uuidString),
+           backup.isSignInEnded() {
+            log.info("[refresh] \(email): sign-in has ended; not sending the refresh token")
+            markSignInEnded(account, backup: backup)
             return false
         }
 
